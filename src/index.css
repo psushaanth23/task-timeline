@@ -737,6 +737,19 @@ select,
   background: rgba(255, 122, 149, 0.26);
   color: #ffc2cf;
 }
+.confirm-btn.is-primary {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+.confirm-btn.is-primary:hover {
+  background: rgba(56, 189, 248, 0.28);
+  color: #bae6fd;
+}
+.confirm-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
 
 /* ── To-do panel ───────────────────────────────────────────────────────────
    Flat rows on black; a level-0 task with children becomes a group block with

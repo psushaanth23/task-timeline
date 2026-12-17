@@ -30,6 +30,8 @@ import CompletedPage from './components/CompletedPage.jsx';
 import TodoPanel from './components/TodoPanel.jsx';
 import { hydrateTodos, genTodoId, childrenOf, subtreeIds, depthOf, MAX_TODO_DEPTH, TODO_MINUTES } from './lib/todos.js';
 import ConfirmDeleteTrack from './components/ConfirmDeleteTrack.jsx';
+import PasteScheduleModal from './components/PasteScheduleModal.jsx';
+import { parseScheduleText, planImport } from './lib/scheduleImport.js';
 import { fmt, fmtHour, fmtHM, fmtDateTime, durLabel, MS_PER_MIN, localMidnightMs, localMidnightDaysAgoMs, minutesSince } from './lib/time.js';
 import { hexToRgba } from './lib/color.js';
 import { bezier } from './lib/geometry.js';
@@ -161,6 +163,8 @@ export default class App extends React.Component {
       backlogTrackId: null,
       // Track id awaiting delete confirmation (it still has pending work), or null.
       confirmDeleteTrackId: null,
+      // "Paste schedule" dialog: null when closed, else the text it opens with.
+      pasteSchedule: null,
       // Backlog entry id hovered in that panel: the board draws a ghost where it lands.
       backlogHoverId: null,
       // Width (px) of the right-docked detail panel; user-resizable + persisted.
@@ -210,6 +214,7 @@ export default class App extends React.Component {
       trackWidth: TRACKW_DEFAULT,
     };
     this.onBoardDblClick = this.onBoardDblClick.bind(this);
+    this.onDocPaste = this.onDocPaste.bind(this);
     this.onBoardMouseDown = this.onBoardMouseDown.bind(this);
     this.onBoardPointerMove = this.onBoardPointerMove.bind(this);
     this.onBoardPointerUp = this.onBoardPointerUp.bind(this);
@@ -656,6 +661,14 @@ export default class App extends React.Component {
     // so re-anchor to today whenever "now" leaves the canvas (#96).
     this.timer = setInterval(() => this.tickNow(), 15000);
     document.addEventListener('keydown', this.onDocKeyDown);
+    document.addEventListener('paste', this.onDocPaste);
+    // A task copy made with ⌘C lives only in memory. Once the window loses
+    // focus the user may have copied something else (e.g. a schedule table in
+    // another app), so ⌘V then checks the system clipboard first (onDocPaste).
+    this._onWindowBlur = () => {
+      this._clipboardStale = true;
+    };
+    window.addEventListener('blur', this._onWindowBlur);
     // Capture phase: several inner elements (task cards, panels, lane buttons)
     // stopPropagation on mousedown, which would hide the click from a bubble-phase
     // listener. Capturing runs before any of them, so outside-click detection is
@@ -1303,6 +1316,8 @@ export default class App extends React.Component {
     window.removeEventListener('pagehide', this._onBeforeUnload);
     this.flushDiskSave();
     document.removeEventListener('keydown', this.onDocKeyDown);
+    document.removeEventListener('paste', this.onDocPaste);
+    window.removeEventListener('blur', this._onWindowBlur);
     document.removeEventListener('mousedown', this.onDocPointerDown, true);
     window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('beforeunload', this._onBeforeUnload);
@@ -1462,6 +1477,7 @@ export default class App extends React.Component {
         parentIds: [...(t.parentIds || [])],
         notes: t.notes || '',
       }));
+    this._clipboardStale = false;
     return true;
   }
 
@@ -1488,6 +1504,8 @@ export default class App extends React.Component {
   }
 
   onDocKeyDown(e) {
+    // The paste-schedule dialog handles its own keys.
+    if (this.state.pasteSchedule !== null) return;
     // A confirmation dialog is open: Esc cancels it; every other shortcut waits.
     if (this.state.confirmDeleteTrackId) {
       if (e.key === 'Escape') {
@@ -1523,6 +1541,9 @@ export default class App extends React.Component {
       return;
     }
     if (mod && (e.key === 'v' || e.key === 'V')) {
+      // Stale in-app copy: let the browser fire 'paste' so onDocPaste can see
+      // whether the system clipboard holds a schedule table first.
+      if (this._clipboardStale && this._clipboard.length) return;
       if (this.pasteClipboard()) e.preventDefault();
       return;
     }
@@ -1881,6 +1902,82 @@ export default class App extends React.Component {
     const { board, backlog } = this.pendingForTrack(index);
     if (!board.length && !backlog.length) return this.deleteTrack(index);
     this.setState({ confirmDeleteTrackId: this.state.tracks[index].id });
+  }
+
+  // ---- Paste schedule -------------------------------------------------------
+
+  // Plain ⌘V on the board (nothing being typed into). A schedule table opens
+  // the Paste schedule dialog with it; anything else falls back to the in-app
+  // task clipboard, as before.
+  onDocPaste(e) {
+    if (this.state.pasteSchedule !== null || this.state.confirmDeleteTrackId) return;
+    const el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+    const text = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
+    if (this.state.route === 'timeline' && text && parseScheduleText(text).rows.length) {
+      e.preventDefault();
+      this.openPasteSchedule(text);
+      return;
+    }
+    if (this._clipboard.length && this.pasteClipboard()) e.preventDefault();
+  }
+
+  openPasteSchedule(text = '') {
+    if (this.isReadOnly()) {
+      this.flashReadOnly();
+      return;
+    }
+    this.setState({ pasteSchedule: String(text || '') });
+  }
+
+  // Adds every row the dialog previewed in ONE persist() call, so a single ⌘Z
+  // takes the whole paste back (tasks and any tracks it created). The plan is
+  // rebuilt here from the live board, not taken from the dialog, in case a sync
+  // changed tracks or tasks while it was open.
+  importSchedule({ text, allToday, defaultTrackId }) {
+    if (this.isReadOnly()) {
+      this.flashReadOnly();
+      return;
+    }
+    const { tasks, tracks, originMs } = this.state;
+    const plan = planImport(
+      parseScheduleText(text),
+      { tasks, tracks, originMs, totalMin: LAYOUT.totalMin, nowMs: Date.now() },
+      { allToday, defaultTrackId, palette: this.palette },
+    );
+    if (!plan.create.length) return this.setState({ pasteSchedule: null });
+    const stamp = Date.now();
+    const newTracks = plan.newTracks.map((n, i) => ({ id: genTrackId() + '_' + i, name: n.name, color: n.color, tagIds: [] }));
+    const made = plan.create.map((r, i) => ({
+      id: 'id' + stamp + '_' + i + '_' + Math.floor(Math.random() * 9999),
+      title: r.title,
+      notes: r.notes || '',
+      lane: r.lane,
+      start: r.startOff,
+      duration: r.duration,
+      done: !!r.done,
+      parentIds: [],
+      ...(r.done ? { completedAt: stamp } : {}),
+    }));
+    this.setState({ pasteSchedule: null, selection: made.map((t) => t.id) });
+    this.persist([...tasks, ...made], newTracks.length ? [...tracks, ...newTracks] : null);
+    if (this.state.route === 'timeline') requestAnimationFrame(() => this.jumpToNow(true));
+  }
+
+  renderPasteSchedule() {
+    return (
+      <PasteScheduleModal
+        initialText={this.state.pasteSchedule}
+        tasks={this.state.tasks}
+        tracks={this.state.tracks}
+        originMs={this.state.originMs}
+        totalMin={LAYOUT.totalMin}
+        palette={this.palette}
+        timeFormat={this.props.timeFormat}
+        onCancel={() => this.setState({ pasteSchedule: null })}
+        onImport={(opts) => this.importSchedule(opts)}
+      />
+    );
   }
 
   renderConfirmDeleteTrack() {
@@ -5230,6 +5327,7 @@ export default class App extends React.Component {
       onOpenArchive: () => this.goArchive(),
       onOpenCompleted: () => this.goCompleted(),
       onCopySchedule: () => this.copyScheduleSnapshot(),
+      onPasteSchedule: () => this.openPasteSchedule(),
       onOpenTodo: () => this.openTodoPanel(),
       todoOpen: this.state.todoPanelOpen,
       todoCount: this.state.todos.filter(
@@ -5558,6 +5656,7 @@ export default class App extends React.Component {
           )}
         </div>
         {this.state.confirmDeleteTrackId && this.renderConfirmDeleteTrack()}
+        {this.state.pasteSchedule !== null && this.renderPasteSchedule()}
         {tp && pickerTrack && (
           <TagPicker
             rect={tp.rect}

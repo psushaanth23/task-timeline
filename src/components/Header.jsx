@@ -168,6 +168,7 @@ export default function Header(props) {
     onOpenCompleted,
     completedCount = 0,
     onCopySchedule,
+    onPasteSchedule,
     onOpenTodo,
     todoCount = 0,
     todoOpen = false,
@@ -240,6 +241,15 @@ export default function Header(props) {
     }, 1400);
   };
   const copyLabel = copyState === 'ok' ? 'Copied ✓' : copyState === 'fail' ? 'Copy failed' : 'Copy schedule';
+  // Clipboard with a down arrow: "paste a schedule table in".
+  const pasteIcon = (size) => (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="8" y="3" width="8" height="4" rx="1" />
+      <path d="M16 5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" />
+      <line x1="12" y1="10.5" x2="12" y2="17.5" />
+      <polyline points="9 14.5 12 17.5 15 14.5" />
+    </svg>
+  );
   const copyIcon = (size) => (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="8" y="3" width="8" height="4" rx="1" />
@@ -402,6 +412,22 @@ export default function Header(props) {
         {copyIcon(14)}
         {copyState ? copyLabel : 'Copy schedule (3 days)'}
       </HoverButton>
+      {onPasteSchedule && (
+        <HoverButton
+          onClick={() => {
+            setMenuOpen(false);
+            onPasteSchedule();
+          }}
+          title="Paste a schedule table and put its tasks on today's timeline"
+          aria-label="Paste schedule"
+          role="menuitem"
+          style={menuRowStyle}
+          hoverStyle={menuRowHoverStyle}
+        >
+          {pasteIcon(14)}
+          Paste schedule…
+        </HoverButton>
+      )}
       <div style={menuDividerStyle} />
       <div style={menuSectionLabelStyle}>Lists</div>
       <HoverButton
@@ -1046,6 +1072,29 @@ export default function Header(props) {
           {copyIcon(15)}
           {copyState && <span style={{ fontSize: '12px' }}>{copyLabel}</span>}
         </HoverButton>
+        {/* Paste schedule: a table of tasks in, scheduled onto today. */}
+        {onPasteSchedule && (
+          <HoverButton
+            onClick={() => onPasteSchedule()}
+            title="Paste schedule: put a table of tasks on today's timeline (or just ⌘V a table on the board)"
+            aria-label="Paste schedule"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              background: 'rgba(56,189,248,.08)',
+              border: '1px solid rgba(56,189,248,.35)',
+              color: '#7dd3fc',
+              padding: '8px 12px',
+              borderRadius: '9px',
+              fontSize: '13px',
+              cursor: 'pointer',
+              fontWeight: 600,
+            }}
+            hoverStyle={{ background: 'rgba(56,189,248,.18)', color: '#bae6fd' }}
+          >
+            {pasteIcon(15)}
+          </HoverButton>
+        )}
         {/* Focus / Pomodoro timer — toggled panel, styled like Now. Teal accent when open. */}
         <HoverButton
           onClick={() => onTogglePomodoro && onTogglePomodoro()}
