@@ -3,6 +3,7 @@ import { hexToRgba } from '../lib/color.js';
 import { fmt, fmtDateTime, durLabel } from '../lib/time.js';
 import { MarkdownView } from './MarkdownNotes.jsx';
 import RichTitle from './RichTitle.jsx';
+import { AgentMark } from './ui.jsx';
 import { isBreakTrack } from '../lib/constants.js';
 
 // Completed page (hash route #/completed): every finished task — still on the
@@ -176,23 +177,6 @@ function IdleGap({ from, to, timeFormat, m, narrow }) {
   );
 }
 
-const CLAY = '#d97757';
-
-const ClaudeSpark = ({ size = 12 }) => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill={CLAY}
-    aria-label="Claude session"
-    role="img"
-    style={{ flex: 'none', filter: 'drop-shadow(0 0 4px rgba(217,119,87,.5))' }}
-  >
-    <path d="M12 2.5c.5 4.2 2.8 6.6 7 7.2-4.2.6-6.5 3-7 7.2-.5-4.2-2.8-6.6-7-7.2 4.2-.6 6.5-3 7-7.2z" />
-    <path d="M19 15.5c.25 1.9 1.3 3 3 3.3-1.7.3-2.75 1.4-3 3.3-.25-1.9-1.3-3-3-3.3 1.7-.3 2.75-1.4 3-3.3z" />
-  </svg>
-);
-
 // A break spans the whole row like a scene break in a story, so the run of work
 // cards visibly stops. Solid indigo (logged rest) rather than the dashed amber
 // of an idle gap (time nobody accounted for). The rail passes behind it.
@@ -304,7 +288,7 @@ function CompletedItem({ item, timeFormat, maxDuration, m, narrow }) {
   const hasNotes = typeof item.notes === 'string' && item.notes.trim().length > 0;
   const color = item.trackColor || '#94a3b8';
   const pad = m.pad;
-  const padL = item.claudeSession ? pad + 3 : pad;
+  const padL = pad;
   const pct = Math.max(4, Math.round(100 * Math.min(1, (item.duration || 0) / (maxDuration || 60))));
 
   // Track (timeline) the task belongs to — a tinted pill that always shows the
@@ -373,10 +357,8 @@ function CompletedItem({ item, timeFormat, maxDuration, m, narrow }) {
           paddingLeft: padL + 'px',
           borderRadius: '11px',
           overflow: 'hidden',
-          background: item.claudeSession
-            ? 'linear-gradient(180deg, #e08a6a, #c26545) 0 0 / 4px 100% no-repeat, rgba(217,119,87,.05)'
-            : 'rgba(255,255,255,.028)',
-          border: '1px solid ' + (item.claudeSession ? 'rgba(217,119,87,.28)' : 'rgba(255,255,255,.07)'),
+          background: 'rgba(255,255,255,.028)',
+          border: '1px solid rgba(255,255,255,.07)',
         }}
       >
         {/* Title line. One line by default; click it to read the whole thing. */}
@@ -404,7 +386,6 @@ function CompletedItem({ item, timeFormat, maxDuration, m, narrow }) {
               cursor: 'pointer',
             }}
           >
-            {item.claudeSession && <ClaudeSpark size={narrow ? 11 : 12} />}
             <span
               style={
                 full
@@ -444,7 +425,9 @@ function CompletedItem({ item, timeFormat, maxDuration, m, narrow }) {
           {/* Phone: time spent sits right above the right end of the bar below.
               Wide screens keep it in its own column outside the card. */}
           {narrow && (
-            <span style={{ marginLeft: 'auto', flex: 'none', fontSize: '11.5px', fontWeight: 600, color: 'rgba(231,233,238,.82)', whiteSpace: 'nowrap' }}>
+            <span style={{ marginLeft: 'auto', flex: 'none', display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '11.5px', fontWeight: 600, color: 'rgba(231,233,238,.82)', whiteSpace: 'nowrap' }}>
+              {/* #agent: no right-hand column on a phone, so the caret rides beside the duration. */}
+              {item.createdBy === 'ai' && <AgentMark />}
               {durLabel(item.duration || 0)}
             </span>
           )}
@@ -480,6 +463,8 @@ function CompletedItem({ item, timeFormat, maxDuration, m, narrow }) {
           <span style={{ fontFamily: mono, fontSize: '12.5px', fontWeight: 600, color: 'rgba(231,233,238,.82)', whiteSpace: 'nowrap' }}>
             {durLabel(item.duration || 0)}
           </span>
+          {/* #agent: created by the agent — under the duration label. */}
+          {item.createdBy === 'ai' && <AgentMark />}
           <span style={{ position: 'relative', width: '84px', height: '4px', borderRadius: '2px', background: 'rgba(255,255,255,.07)', overflow: 'hidden' }}>
             <span
               style={{

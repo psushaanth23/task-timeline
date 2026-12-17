@@ -82,6 +82,9 @@ export function saveStateBeacon(state, baseRev = null) {
     const payload = { ...state };
     if (baseRev !== null) payload.baseRev = baseRev;
     const body = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+    // Browsers cap beacon bodies at ~64 KB and just return false above that; skip
+    // it (the regular PUT / boot merge cover us) rather than pretend.
+    if (body.size >= 60 * 1024) return false;
     return navigator.sendBeacon(ENDPOINT, body);
   } catch (e) {
     return false;

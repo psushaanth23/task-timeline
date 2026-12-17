@@ -167,6 +167,7 @@ export default function Header(props) {
     archiveCount = 0,
     onOpenCompleted,
     completedCount = 0,
+    onCopySchedule,
     onOpenTodo,
     todoCount = 0,
     todoOpen = false,
@@ -225,6 +226,28 @@ export default function Header(props) {
   // state and closes on outside click / Escape, but stays open while the
   // user is mid-adjustment on a toggle or the density slider.
   const [menuOpen, setMenuOpen] = React.useState(false);
+  // "Copy schedule" feedback: 'ok' / 'fail' flashes on the button, then resets.
+  const [copyState, setCopyState] = React.useState(null);
+  const copyTimer = React.useRef(null);
+  React.useEffect(() => () => clearTimeout(copyTimer.current), []);
+  const copySchedule = async (after) => {
+    const ok = onCopySchedule ? await onCopySchedule() : false;
+    setCopyState(ok ? 'ok' : 'fail');
+    clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => {
+      setCopyState(null);
+      after && after();
+    }, 1400);
+  };
+  const copyLabel = copyState === 'ok' ? 'Copied ✓' : copyState === 'fail' ? 'Copy failed' : 'Copy schedule';
+  const copyIcon = (size) => (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="8" y="3" width="8" height="4" rx="1" />
+      <path d="M16 5h2a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2" />
+      <line x1="8" y1="12" x2="16" y2="12" />
+      <line x1="8" y1="16" x2="13" y2="16" />
+    </svg>
+  );
   const menuContainerRef = React.useRef(null);
   // The dropdown is rendered position:fixed (anchored to the button's measured
   // rect) rather than absolutely inside the header. The header scrolls
@@ -366,6 +389,19 @@ export default function Header(props) {
         </HoverButton>
       )}
 
+      <div style={menuDividerStyle} />
+      <div style={menuSectionLabelStyle}>Share</div>
+      <HoverButton
+        onClick={() => copySchedule(() => setMenuOpen(false))}
+        title="Copy yesterday, today and tomorrow (tasks + free slots) to paste into an AI chat"
+        aria-label="Copy schedule for yesterday, today and tomorrow"
+        role="menuitem"
+        style={copyState === 'ok' ? { ...menuRowStyle, color: '#7dd3fc' } : menuRowStyle}
+        hoverStyle={menuRowHoverStyle}
+      >
+        {copyIcon(14)}
+        {copyState ? copyLabel : 'Copy schedule (3 days)'}
+      </HoverButton>
       <div style={menuDividerStyle} />
       <div style={menuSectionLabelStyle}>Lists</div>
       <HoverButton
@@ -985,6 +1021,30 @@ export default function Header(props) {
           {completedCount > 0 && (
             <span style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '12px' }}>{completedCount}</span>
           )}
+        </HoverButton>
+        {/* Copy schedule: yesterday/today/tomorrow as Markdown for an AI chat. */}
+        <HoverButton
+          onClick={() => copySchedule()}
+          title="Copy yesterday, today and tomorrow (tasks + free slots) to paste into an AI chat"
+          aria-label="Copy schedule for yesterday, today and tomorrow"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '7px',
+            background: copyState === 'ok' ? 'rgba(56,189,248,.2)' : 'rgba(56,189,248,.08)',
+            border: '1px solid rgba(56,189,248,' + (copyState === 'ok' ? '.6' : '.35') + ')',
+            color: copyState === 'fail' ? '#fca5a5' : '#7dd3fc',
+            padding: '8px 12px',
+            borderRadius: '9px',
+            fontSize: '13px',
+            cursor: 'pointer',
+            fontWeight: 600,
+            whiteSpace: 'nowrap',
+          }}
+          hoverStyle={{ background: 'rgba(56,189,248,.18)', color: '#bae6fd' }}
+        >
+          {copyIcon(15)}
+          {copyState && <span style={{ fontSize: '12px' }}>{copyLabel}</span>}
         </HoverButton>
         {/* Focus / Pomodoro timer — toggled panel, styled like Now. Teal accent when open. */}
         <HoverButton

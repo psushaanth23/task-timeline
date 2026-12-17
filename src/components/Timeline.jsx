@@ -1,7 +1,7 @@
 import React from 'react';
 import { isCoarsePointer } from '../lib/responsive.js';
 import { createPortal } from 'react-dom';
-import { HoverButton, StitchMark } from './ui.jsx';
+import { HoverButton, StitchMark, AgentMark } from './ui.jsx';
 import ChainLink from './ChainLink.jsx';
 import SelectionBox from './SelectionBox.jsx';
 import TrackName from './TrackName.jsx';
@@ -620,6 +620,7 @@ export default function Timeline(props) {
           </div>
           {!t.narrow && (
             <div
+              className="task-time"
               style={{
                 fontSize: '10px',
                 opacity: 0.9,
@@ -676,24 +677,8 @@ export default function Timeline(props) {
               <line x1="8" y1="17" x2="13" y2="17" />
             </svg>
           </button>
-          {/* Bottom-right corner: toggle the Claude-session marker. Always
-              visible once set; revealed on card hover otherwise. */}
-          <button
-            type="button"
-            className={t.claudeSession ? 'task-claude-btn is-on' : 'task-claude-btn'}
-            data-no-drag="true"
-            title={t.claudeSession ? 'Claude session — click to unset' : 'Mark as Claude session'}
-            aria-label={t.claudeSession ? 'Unmark Claude session' : 'Mark as Claude session'}
-            aria-pressed={!!t.claudeSession}
-            onMouseDown={(e) => e.stopPropagation()}
-            onDoubleClick={(e) => e.stopPropagation()}
-            onClick={t.onToggleClaude}
-          >
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 2.5c.5 4.2 2.8 6.6 7 7.2-4.2.6-6.5 3-7 7.2-.5-4.2-2.8-6.6-7-7.2 4.2-.6 6.5-3 7-7.2z" />
-              <path d="M19 15.5c.25 1.9 1.3 3 3 3.3-1.7.3-2.75 1.4-3 3.3-.25-1.9-1.3-3-3-3.3 1.7-.3 2.75-1.4 3-3.3z" />
-            </svg>
-          </button>
+          {/* #agent: bottom-right corner, where the Claude-session sparkle used to sit. */}
+          {t.agentMade && <AgentMark />}
           {renderHud(t.hud)}
         </div>
         );

@@ -249,6 +249,10 @@ export default function MarkdownNotes({ value, onSave, todoSnapshots, onToggleTo
   const [draft, setDraft] = React.useState(value || '');
   const [uploading, setUploading] = React.useState(false);
   const taRef = React.useRef(null);
+  // The note text when this edit session began. The save hands it to the app so a
+  // change that landed meanwhile (the AI appended, another device edited) is
+  // three-way merged with the draft instead of being overwritten by it.
+  const startRef = React.useRef(value || '');
 
   // #90: flip the clicked task-list checkbox in the note text (with cascade +
   // restore) and persist. Prefers onToggleTodo (saves text + snapshots); falls
@@ -279,7 +283,9 @@ export default function MarkdownNotes({ value, onSave, todoSnapshots, onToggleTo
 
   const commit = () => {
     setEditing(false);
-    if ((draft || '') !== (value || '')) onSave(draft);
+    // Compare with what the edit STARTED from, not the (possibly newer) prop:
+    // an untouched draft must never overwrite someone else's change.
+    if ((draft || '') !== startRef.current) onSave(draft, startRef.current);
   };
   const cancel = () => {
     setDraft(value || '');
@@ -414,7 +420,7 @@ export default function MarkdownNotes({ value, onSave, todoSnapshots, onToggleTo
 
   const empty = !(value && value.trim());
   return (
-    <div onDoubleClick={() => setEditing(true)} title="Double-click to edit" style={viewStyle}>
+    <div onDoubleClick={() => { startRef.current = value || ''; setEditing(true); }} title="Double-click to edit" style={viewStyle}>
       {empty ? (
         <div style={placeholderStyle}>No notes yet — double-click to add Markdown notes.</div>
       ) : (

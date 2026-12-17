@@ -1,7 +1,7 @@
 import React from 'react';
 import { MarkdownView } from './MarkdownNotes.jsx';
 import { flattenTodos, childrenOf } from '../lib/todos.js';
-import { StitchMark } from './ui.jsx';
+import { StitchMark, AgentMark } from './ui.jsx';
 import RichTitle from './RichTitle.jsx';
 
 // Right-docked to-do panel (opened from the header's To-do button).
@@ -202,6 +202,8 @@ function TodoRow({
           <>
           {/* #link: same stitch mark the board card carries, so the pair reads
               from either side. */}
+          {/* #agent: created by the agent — caret first, then the stitch. */}
+          {t.createdBy === 'ai' && <AgentMark />}
           {scheduled && <StitchMark title={t.schedLabel ? 'On the board · ' + t.schedLabel : 'On the board'} />}
           <span
             className={'todo-ttl' + (t.done ? ' done' : '') + (isGroupHead ? ' head' : '')}
@@ -366,11 +368,12 @@ function TodoRow({
               defaultValue={t.notes}
               autoFocus
               spellCheck={false}
+              onFocus={(e) => { e.target.dataset.start = e.target.value; }}
               onKeyDown={(e) => {
                 e.stopPropagation();
                 if (e.key === 'Escape') e.target.blur();
               }}
-              onBlur={(e) => api.saveNotes(t.id, e.target.value)}
+              onBlur={(e) => api.saveNotes(t.id, e.target.value, e.target.dataset.start)}
             />
           ) : (
             <div onDoubleClick={() => api.editNote(t.id)} title="Double-click to edit">
@@ -495,8 +498,8 @@ export default function TodoPanel({ todos, deletedTodos = [], tracks, draftId, o
     closeNote: (id) => patch({ notes: { ...state.notes, [id]: false }, editNote: null }),
     openEmptyNote: (id) => patch({ notes: { ...state.notes, [id]: true }, editNote: id, menu: null }),
     editNote: (id) => patch({ editNote: id }),
-    saveNotes: (id, notes) => {
-      onChange({ type: 'notes', id, notes });
+    saveNotes: (id, notes, start) => {
+      onChange({ type: 'notes', id, notes, start });
       patch({ editNote: null });
     },
     toggleMenu: (id) => patch({ menu: state.menu === id ? null : id }),

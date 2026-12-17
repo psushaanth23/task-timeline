@@ -92,3 +92,11 @@ export const StitchMark = ({ title }) => (
     <i />
   </span>
 );
+
+// #agent: a task or to-do the agent created, not the user. A mono prompt caret —
+// "a machine typed this line". Corner of a board card, start of a to-do row.
+export const AgentMark = ({ title }) => (
+  <span className="agent-mark" title={title || 'Created by the agent'} aria-label="Created by the agent">
+    &gt;_
+  </span>
+);

@@ -13,6 +13,9 @@ export function hydrateTodos(raw) {
   return raw
     .filter((t) => t && t.id)
     .map((t) => ({
+      // Unknown fields written by other producers (e.g. the AI API) pass through
+      // untouched; the known ones below are validated/defaulted on top.
+      ...t,
       id: t.id,
       title: typeof t.title === 'string' && t.title.trim() ? t.title : 'Untitled task',
       notes: typeof t.notes === 'string' ? t.notes : '',

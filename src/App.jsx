@@ -33,9 +33,20 @@ import ConfirmDeleteTrack from './components/ConfirmDeleteTrack.jsx';
 import { fmt, fmtHour, fmtHM, fmtDateTime, durLabel, MS_PER_MIN, localMidnightMs, localMidnightDaysAgoMs, minutesSince } from './lib/time.js';
 import { hexToRgba } from './lib/color.js';
 import { bezier } from './lib/geometry.js';
-import { loadData, saveData, loadView, saveView } from './lib/storage.js';
+import { loadData, loadSyncRecord, saveSyncRecord, loadView, saveView } from './lib/storage.js';
+import { mergeStates, mergeNotes, sameData, extrasOf } from './lib/merge.js';
+
+// The browser's IANA zone (e.g. "Asia/Kolkata"), or '' when unavailable.
+const browserTimeZone = () => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  } catch (e) {
+    return '';
+  }
+};
 import { loadState, saveState, saveStateBeacon } from './lib/remoteStore.js';
 import { EdgeAutoScroller } from './lib/autoscroll.js';
+import { buildScheduleSnapshot } from './lib/scheduleSnapshot.js';
 
 // Horizontal mode: slider controls time density (pixels per minute).
 const ZOOM_MIN = 1;
@@ -235,6 +246,30 @@ export default class App extends React.Component {
     // When the user last changed something HERE. A recent local edit wins a
     // conflict; an idle client yields to whatever the other device saved.
     this._lastEditAt = 0;
+    // Three-way-merge bookkeeping (lib/merge.js). `_base` is the last state this
+    // client and the server agreed on (disk-shaped, normalized); `_dirty` means
+    // local edits the server hasn't acknowledged yet (persisted, so a reload that
+    // lost a 409'd beacon can still merge them); `_editSeq` ticks on every edit so
+    // an in-flight save can tell whether newer edits landed while it was away.
+    //
+    // The three (plus the cache itself) persist together as ONE localStorage
+    // record (lib/storage.js) so a boot only ever merges a consistent snapshot,
+    // and other tabs of this browser can't clear or mix them.
+    const rec = loadSyncRecord();
+    this._base = rec ? rec.base : null;
+    this._dirty = rec ? rec.dirty : false;
+    this._localBlob = rec ? rec.local : null;
+    // Unknown top-level keys of the server blob (e.g. written by the AI API).
+    // They ride along in every payload so our whole-file PUT never drops them.
+    this._extras = rec ? extrasOf(rec.local) : {};
+    this._tabId = 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    // Id of the last write whose fate we don't know (an unload beacon cannot read
+    // its response). The server echoes the id of the last browser write it applied
+    // as `lastWriteId`; seeing ours there means "that write landed".
+    this._pendingWriteId = rec ? rec.pendingWriteId : null;
+    this._writeCounter = 0;
+    this._editSeq = 0;
+    this._polling = false;
     this._saveInFlight = false;
     this._saveAgain = false;
     this._diskTimer = null;
@@ -387,6 +422,8 @@ export default class App extends React.Component {
       name: d.name || 'Untitled',
       color: d.color || PALETTE[0],
       tagIds: Array.isArray(d.tagIds) ? d.tagIds : [],
+      // #agent: keep provenance through archive → restore.
+      ...(d.createdBy ? { createdBy: d.createdBy } : {}),
       deletedAt: typeof d.deletedAt === 'number' ? d.deletedAt : Date.now(),
       tasks: this.hydrateTasks(d.tasks || [], originMs, legacyOriginMs),
     }));
@@ -554,18 +591,42 @@ export default class App extends React.Component {
     );
   }
 
-  // Write the local (localStorage) cache in the absolute persist form.
-  saveLocal(tasks, tracks, tags, deleted, dividers, backlog, todos) {
-    saveData(
-      this.serializeTasks(tasks, this.state.originMs),
-      tracks,
-      this.state.originMs,
-      tags ?? this.state.tags,
-      this.serializeDeleted(deleted ?? this.state.deletedTracks, this.state.originMs),
-      dividers ?? this.state.dividers,
-      backlog ?? this.state.backlog,
-      todos ?? this.state.todos,
+  // Write the local (localStorage) cache in the absolute persist form. `edit`
+  // marks a user edit: the snapshot is stored dirty in the same single write.
+  saveLocal(tasks, tracks, tags, deleted, dividers, backlog, todos, edit) {
+    this._localBlob = this.blobFromSlices(
+      {
+        tasks,
+        tracks,
+        tags: tags ?? this.state.tags,
+        deletedTracks: deleted ?? this.state.deletedTracks,
+        dividers: dividers ?? this.state.dividers,
+        backlog: backlog ?? this.state.backlog,
+        todos: todos ?? this.state.todos,
+        originMs: this.state.originMs,
+      },
+      undefined,
+      this._extras,
     );
+    if (edit) this._dirty = true;
+    this.writeSync();
+  }
+
+  // Persist {base, local, rev, dirty, tabId, pendingWriteId} atomically.
+  writeSync() {
+    saveSyncRecord({
+      base: this._base,
+      local: this._localBlob || this.diskPayload(),
+      rev: this._rev,
+      dirty: this._dirty,
+      tabId: this._tabId,
+      pendingWriteId: this._pendingWriteId,
+    });
+  }
+
+  newWriteId() {
+    this._writeCounter += 1;
+    return this._tabId + '-' + Date.now().toString(36) + '-' + this._writeCounter;
   }
 
   componentDidMount() {
@@ -576,6 +637,9 @@ export default class App extends React.Component {
       delete next.migrated;
       this.setState(next);
     }
+    // Claim an inherited unsynced snapshot (left by a previous session) as ours,
+    // so our eventual clean write is allowed to replace it.
+    if (this._dirty) this.writeSync();
     const v = loadView();
     if (v) {
       this.setState({
@@ -598,22 +662,44 @@ export default class App extends React.Component {
     // reliable; we still bail out for clicks inside a panel / on its opener.
     document.addEventListener('mousedown', this.onDocPointerDown, true);
     window.addEventListener('hashchange', this.onHashChange);
-    // Best-effort flush of any pending debounced disk write on page unload.
-    this._onBeforeUnload = () => {
+    // Flush any unsynced edit when the page is hidden / going away.
+    //  - Hidden (tab switch, phone PWA backgrounding): the page is still alive, so
+    //    run the NORMAL write path now (fetch PUT with baseRev + writeId + the 409
+    //    merge). A beacon can't do this: sendBeacon refuses bodies over ~64 KB
+    //    (a real board is bigger) and returns false.
+    //  - Unload (beforeunload/pagehide): fetch may be cancelled, so ALSO fire a
+    //    best-effort beacon when the payload is small enough. Its result is never
+    //    relied on.
+    // We stay `_dirty` until a confirmed 200. The real safety net is the persisted
+    // dirty flag + base: if neither path lands (or the server moved on and refused
+    // it), the next poll or boot three-way-merges the localStorage copy
+    // (see adoptOnLoad), which also recognises a write that did land via `lastWriteId`.
+    this._flushUnsynced = (unloading) => {
       if (!this._hydrated || this._diskUnavailable) return;
+      // Nothing unsynced: don't write. (Every write bumps the server rev and
+      // rotates a backup.)
+      if (!this._dirty) return;
       clearTimeout(this._diskTimer);
       this._diskTimer = null;
-      // fetch() is cancelled when the page goes away (and mobile Safari often
-      // skips beforeunload entirely), so send a beacon instead.
-      saveStateBeacon(this.diskPayload(), this._rev);
+      const fresh = !this._saveInFlight;
+      this.writeDisk(); // sets _pendingWriteId synchronously when it starts
+      if (unloading && fresh && this._pendingWriteId) {
+        saveStateBeacon({ ...this.diskPayload(), writeId: this._pendingWriteId }, this._rev);
+      }
     };
+    this._onBeforeUnload = () => this._flushUnsynced(true);
     window.addEventListener('beforeunload', this._onBeforeUnload);
     // Phones background a tab instead of unloading it: persist on hide too.
     this._onVisibility = () => {
-      if (document.visibilityState === 'hidden') this._onBeforeUnload();
+      if (document.visibilityState === 'hidden') this._flushUnsynced(false);
       else this.pollDisk();
     };
     document.addEventListener('visibilitychange', this._onVisibility);
+    // Pick up changes the moment the user looks at the app again / the network
+    // returns, instead of waiting for the next interval tick.
+    this._onFocusPoll = () => this.pollDisk();
+    window.addEventListener('focus', this._onFocusPoll);
+    window.addEventListener('online', this._onFocusPoll);
     window.addEventListener('pagehide', this._onBeforeUnload);
     const doJump = () => this.jumpToNow(false);
     requestAnimationFrame(() => requestAnimationFrame(doJump));
@@ -698,19 +784,49 @@ export default class App extends React.Component {
     };
   }
 
-  diskPayload() {
+  // Slice object -> disk-shaped blob (tasks in the absolute `startMs` form).
+  // Shared by diskPayload (live state), normalizeBlob (server copies) and the
+  // undo-history rebase, so every side of a merge is compared in ONE shape.
+  blobFromSlices(s, view, extras) {
     return {
-      tasks: this.serializeTasks(this.state.tasks, this.state.originMs),
-      tracks: this.state.tracks,
-      tags: this.state.tags,
-      deletedTracks: this.serializeDeleted(this.state.deletedTracks, this.state.originMs),
-      dividers: this.state.dividers,
+      // Unknown top-level keys first so the known slices below always win.
+      ...(extras || {}),
+      tasks: this.serializeTasks(s.tasks, s.originMs),
+      tracks: s.tracks,
+      tags: s.tags,
+      deletedTracks: this.serializeDeleted(s.deletedTracks, s.originMs),
+      dividers: s.dividers,
       // Backlog entries are already absolute (startMs), so they persist as-is.
-      backlog: this.state.backlog,
-      todos: this.state.todos,
-      origin: this.state.originMs,
-      view: this.currentView(),
+      backlog: s.backlog,
+      todos: s.todos,
+      origin: s.originMs,
+      view,
     };
+  }
+
+  diskPayload() {
+    return this.blobFromSlices(this.state, this.currentView(), {
+      ...this._extras,
+      // The board window is "today" in THIS browser's zone; the server-side AI API
+      // reads it to place tasks in the same window.
+      timezone: browserTimeZone() || this._extras.timezone,
+    });
+  }
+
+  // A raw blob from the server, run through exactly the load pipeline (hydrate,
+  // re-anchor, backlog sweep, pin Breaks) and back out. This is the form the
+  // merge compares, so defaults this client fills in (notes '', parentIds [],
+  // createdAt…) on records another writer created don't look like local edits.
+  normalizeBlob(blob) {
+    const n = this.adoptSaved(blob);
+    delete n.migrated;
+    return this.blobFromSlices(n, blob.view, extrasOf(blob));
+  }
+
+  setDirty(on) {
+    if (this._dirty === on) return;
+    this._dirty = on;
+    this.writeSync();
   }
 
   // Debounced disk write. No-ops until hydration completes so an in-flight load
@@ -718,6 +834,8 @@ export default class App extends React.Component {
   // on disk before you can reach for the other device.
   syncDisk() {
     this._lastEditAt = Date.now();
+    this._editSeq += 1;
+    this.setDirty(true);
     if (!this._hydrated) {
       this._dirtyBeforeHydration = true;
       return;
@@ -736,34 +854,23 @@ export default class App extends React.Component {
     this.writeDisk();
   }
 
-  // Would writing `mine` over `disk` lose data? Conservative mirror of the
-  // server's guard: any drop in tasks/todos/backlog count, or a task/todo
-  // flipping done→undone, is treated as a regression. Both payloads are in the
-  // serialized disk shape (arrays of {id, done, ...}).
-  regressesDisk(disk, mine) {
-    const len = (x) => (Array.isArray(x) ? x.length : 0);
-    if (len(mine.tasks) < len(disk.tasks)) return true;
-    if (len(mine.todos) < len(disk.todos)) return true;
-    if (len(mine.backlog) < len(disk.backlog)) return true;
-    const doneById = (arr) => {
-      const m = new Map();
-      (Array.isArray(arr) ? arr : []).forEach((t) => t && t.id != null && m.set(t.id, !!t.done));
-      return m;
-    };
-    for (const key of ['tasks', 'todos']) {
-      const before = doneById(disk[key]);
-      const after = doneById(mine[key]);
-      for (const [id, wasDone] of before) {
-        if (wasDone && after.has(id) && !after.get(id)) return true;
-      }
-    }
-    return false;
-  }
-
   // One write at a time; anything that lands mid-flight is coalesced into a
   // follow-up so the last state always reaches disk.
+  //
+  // Writes are compare-and-set on `_rev`. When the server has moved on (another
+  // device, or the AI API mutating state.json) it answers 409 with its current
+  // state, and we THREE-WAY MERGE (base = last agreed state, local = live state,
+  // server = that reply; see lib/merge.js) so neither the user's edit nor the
+  // other writer's records are lost, adopt the merged result into the UI, and
+  // retry on top of the server's rev. This replaces the old "force if it
+  // wouldn't regress counts, else drop our edit" heuristic, which lost one side
+  // whenever both had changed (e.g. equal task counts, or the AI added a task
+  // while we edited another).
   async writeDisk() {
-    if (!this._hydrated) return;
+    // Never write while the Mac was unreachable at load: we hold no rev, and a
+    // baseRev-less PUT is accepted blindly (it would clobber whatever the server
+    // gained meanwhile). pollDisk/syncNow reconcile first when it comes back.
+    if (!this._hydrated || this._diskUnavailable) return;
     if (this._saveInFlight) {
       this._saveAgain = true;
       return;
@@ -771,36 +878,45 @@ export default class App extends React.Component {
     this._saveInFlight = true;
     this.markSync('syncing');
     try {
-      const res = await saveState(this.diskPayload(), this._rev);
-      if (res.ok) {
-        if (typeof res.rev === 'number') this._rev = res.rev;
-        this.markSync('online');
-      } else if (res.conflict) {
-        // Someone else (the other device) saved since we last read. If the user
-        // just edited here, their intent normally wins: re-send on top of the
-        // newer revision. BUT a blind force-win can wipe the other device's
-        // work — the exact failure that lost a whole evening of tasks. So we
-        // force only when our write would NOT regress the newer disk state
-        // (no fewer tasks/todos/backlog, no done→undone). If it WOULD regress,
-        // the newer disk wins and we adopt it instead of clobbering.
-        this._rev = typeof res.rev === 'number' ? res.rev : this._rev;
-        const recentlyEdited = Date.now() - this._lastEditAt < 10000;
-        const mine = this.diskPayload();
-        const safe = !res.state || !this.regressesDisk(res.state, mine);
-        if (recentlyEdited && safe) {
-          const retry = await saveState(mine, this._rev, true);
-          if (retry.ok && typeof retry.rev === 'number') this._rev = retry.rev;
-          this.markSync(retry.ok ? 'online' : 'offline');
-        } else if (res.state) {
-          this.applyDiskState(res.state, res.rev);
+      let payload = this.diskPayload();
+      let seq = this._editSeq;
+      let settled = false;
+      for (let attempt = 0; attempt < 5 && !settled; attempt++) {
+        // Every attempt carries a fresh write id (persisted before sending, so a
+        // reply we never see is still recognisable via the server's lastWriteId).
+        this._pendingWriteId = this.newWriteId();
+        this.writeSync();
+        const res = await saveState({ ...payload, writeId: this._pendingWriteId }, this._rev);
+        if (res.ok) {
+          if (typeof res.rev === 'number') this._rev = res.rev;
+          this._base = payload;
+          this._pendingWriteId = null;
+          if (this._editSeq === seq) this._dirty = false;
+          this.writeSync();
           this.markSync('online');
+          settled = true;
+        } else if (res.conflict && res.state) {
+          const r = await this.reconcileConflict(res.state, res.rev);
+          if (r.deferred) {
+            // The user is mid-edit: don't swap data under them. Stay dirty; the
+            // poll retries once they've finished.
+            this.markSync('online');
+            settled = true;
+          } else if (r.inSync) {
+            this.markSync('online');
+            settled = true;
+          } else {
+            payload = r.payload;
+            seq = r.seq;
+          }
         } else {
+          // Not ok and not a conflict → the Mac was unreachable.
           this.markSync('offline');
+          settled = true;
         }
-      } else {
-        // Not ok and not a conflict → the Mac was unreachable.
-        this.markSync('offline');
       }
+      // Lost the race five times in a row: stay dirty, the next poll retries.
+      if (!settled) this.markSync('online');
     } finally {
       this._saveInFlight = false;
       if (this._saveAgain) {
@@ -810,16 +926,138 @@ export default class App extends React.Component {
     }
   }
 
-  // Apply a state object that came from disk (first load, or a newer revision
-  // another device wrote) onto this client.
-  applyDiskState(disk, rev, opts) {
-    const next = this.adoptSaved(disk);
-    const migrated = next.migrated;
-    delete next.migrated;
-    const view = disk.view || {};
-    if (typeof rev === 'number') this._rev = rev;
-    this.setState(
-      {
+  // Merge the server's newer state into our live state (see writeDisk), apply
+  // the result to the UI and report what to send next. `inSync` = the merge left
+  // nothing to write (our edits were already on the server, e.g. a hide-time
+  // beacon that did land).
+  async reconcileConflict(serverRaw, serverRev) {
+    const server = this.normalizeBlob(serverRaw);
+    const local = this.diskPayload();
+    // Our edits are already on the server (e.g. a hide-time beacon that landed,
+    // or a PUT whose reply we never saw): nothing to merge or send.
+    if (sameData(local, server)) {
+      if (typeof serverRev === 'number') this._rev = serverRev;
+      this._base = server;
+      this._extras = extrasOf(serverRaw);
+      this._pendingWriteId = null;
+      this._dirty = false;
+      this.writeSync();
+      return { inSync: true };
+    }
+    // Swapping in merged data mid-gesture (or mid-typing) would shift things under
+    // the user, and a notes draft would then overwrite the merged text.
+    if (this.isUserBusy()) return { deferred: true };
+    // If the server holds exactly the write we sent earlier (its lastWriteId is
+    // ours), that write IS the common ancestor: using the older `_base` would let
+    // stale data revert whatever happened after.
+    const acked = !!this._pendingWriteId && serverRaw.lastWriteId === this._pendingWriteId;
+    const merged = mergeStates(acked ? server : this._base, local, server);
+    await this.adoptExternal(merged, serverRev, { base: server, keepDirty: true, allowRewind: true });
+    const payload = this.diskPayload();
+    const inSync = sameData(payload, server);
+    if (inSync) {
+      this._pendingWriteId = null;
+      this.setDirty(false);
+    }
+    return { inSync, payload, seq: this._editSeq };
+  }
+
+  // Is the user mid-gesture / mid-edit? Adopting external data is deferred (to
+  // the next poll) while so, so nothing shifts under the cursor.
+  isUserBusy() {
+    const s = this.state;
+    if (
+      s.drag || s.groupDrag || s.resize || s.wheelResize || s.marquee || s.wiring || s.trackDrag ||
+      s.editingId || s.editingTrack != null || s.tagPicker || s.trackColorPicker ||
+      s.panelResizing || s.sidebarResizing
+    ) {
+      return true;
+    }
+    const el = typeof document !== 'undefined' ? document.activeElement : null;
+    return !!(el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable));
+  }
+
+  // Undo/redo snapshots are in-memory slices; convert to/from the blob shape so
+  // history can be rebased with the same merge.
+  snapToBlob(snap) {
+    return this.blobFromSlices({ ...snap, originMs: this.state.originMs }, undefined);
+  }
+
+  blobToSnap(blob) {
+    const originMs = this.state.originMs;
+    const tracks = this.normalizeTracks(blob.tracks, this.state.tracks);
+    return {
+      tasks: this.hydrateTasks(blob.tasks || [], originMs),
+      tracks,
+      tags: this.normalizeTags(blob),
+      deletedTracks: this.hydrateDeleted(blob.deletedTracks, originMs),
+      dividers: this.normalizeDividers(blob.dividers, tracks),
+      backlog: this.hydrateBacklog(blob.backlog),
+      todos: hydrateTodos(blob.todos),
+    };
+  }
+
+  // Adopting external state (the AI, another device) changes records that every
+  // undo/redo snapshot also holds. Restoring a stale snapshot would silently
+  // delete the new records on the next save, so we REBASE the history: each
+  // snapshot is three-way merged with (base = state before adoption, theirs =
+  // the snapshot, ours = the adopted state), i.e. the external changes are
+  // layered into every snapshot while the undo steps themselves are preserved.
+  // If anything goes wrong the history is cleared instead (never left stale).
+  rebaseHistory(oldBlob, newBlob) {
+    if (!this.undoStack.length && !this.redoStack.length) return;
+    if (sameData(oldBlob, newBlob)) return;
+    try {
+      const rb = (snap) => this.blobToSnap(mergeStates(oldBlob, this.snapToBlob(snap), newBlob));
+      const undo = this.undoStack.map(rb);
+      const redo = this.redoStack.map(rb);
+      this.undoStack = undo;
+      this.redoStack = redo;
+    } catch (e) {
+      this.undoStack = [];
+      this.redoStack = [];
+    }
+  }
+
+  // Apply a disk-shaped blob (a server copy, or a merge result) onto this client
+  // and resolve once React has committed it. Only data slices (+ synced view
+  // prefs) are touched — open panels, inline edits, drags and zoom survive; ids
+  // that vanished are pruned from selection/panel, and index-based popovers are
+  // re-pointed by track id.
+  //   opts.base      the server state this adoption is "in sync with"
+  //   opts.keepDirty caller manages the dirty flag (conflict-merge path)
+  //   opts.jump      first load: scroll to now, write back migrations
+  //   opts.allowRewind  accept a rev <= ours (only the 409 reply, which is the
+  //                     server's authoritative answer to a write we just made)
+  adoptExternal(blob, rev, opts = {}) {
+    return new Promise((resolve) => {
+      // Adoption is rev-monotonic: a reply that was overtaken by our own write
+      // (or any older read) must never replace newer state, rewind `_rev`/`_base`
+      // or rebase the undo history onto the past.
+      if (
+        !opts.allowRewind &&
+        typeof rev === 'number' &&
+        typeof this._rev === 'number' &&
+        rev <= this._rev
+      ) {
+        resolve({ stale: true });
+        return;
+      }
+      const next = this.adoptSaved(blob);
+      const migrated = next.migrated;
+      delete next.migrated;
+      const view = blob.view || {};
+      const extras = extrasOf(blob);
+      const base = opts.base || this.blobFromSlices(next, blob.view, extras);
+      this.rebaseHistory(this.diskPayload(), this.blobFromSlices(next, blob.view, extras));
+      this._extras = extras;
+      const taskIds = new Set(next.tasks.map((t) => t.id));
+      const oldTracks = this.state.tracks;
+      const newTrackIdx = (i) => {
+        const tr = oldTracks[i];
+        return tr ? next.tracks.findIndex((x) => x.id === tr.id) : -1;
+      };
+      const patch = {
         ...next,
         orientation: view.orientation || this.state.orientation,
         sidebarWidth: view.sidebarWidth || this.state.sidebarWidth,
@@ -828,28 +1066,88 @@ export default class App extends React.Component {
         zoom: view.zoom ?? this.state.zoom,
         trackWidth: view.trackWidth ?? this.state.trackWidth,
         panelWidth: view.panelWidth ?? this.state.panelWidth,
-      },
-      () => {
-        this.saveLocal(this.state.tasks, this.state.tracks, this.state.tags);
+        selection: this.state.selection.filter((id) => taskIds.has(id)),
+      };
+      if (this.state.panelTaskId && !taskIds.has(this.state.panelTaskId)) patch.panelTaskId = null;
+      if (this.state.editingTrack != null) {
+        const j = newTrackIdx(this.state.editingTrack);
+        patch.editingTrack = j >= 0 ? j : null;
+      }
+      ['tagPicker', 'trackColorPicker'].forEach((k) => {
+        const p = this.state[k];
+        if (!p) return;
+        const j = newTrackIdx(p.trackIndex);
+        patch[k] = j >= 0 ? { ...p, trackIndex: j } : null;
+      });
+      this.setState(patch, () => {
         saveView(this.currentView());
         this._hydrated = true;
-        if (opts && opts.jump) {
-          // Write the re-anchored/backlogged result straight back, so the file
-          // stops carrying the stale origin and the sweep isn't redone next load.
-          if (migrated) this.writeDisk();
-          this.jumpToNow(false);
+        if (typeof rev === 'number') this._rev = rev;
+        this._base = base;
+        // One atomic record: cache + base + rev together (never half-updated).
+        this.saveLocal(this.state.tasks, this.state.tracks, this.state.tags);
+        if (!opts.keepDirty) {
+          // Anything that now differs from the server (merged local edits, or a
+          // re-anchor/backlog-sweep migration on first load) still has to go out.
+          const differs = !sameData(this.diskPayload(), base) || (opts.jump && migrated);
+          if (differs) {
+            this._editSeq += 1;
+            this.setDirty(true);
+            if (!this._diskUnavailable) this.writeDisk();
+          } else {
+            this._pendingWriteId = null;
+            this.setDirty(false);
+            this.writeSync();
+          }
         }
-      },
-    );
+        if (opts.jump) this.jumpToNow(false);
+        resolve({ migrated });
+      });
+    });
+  }
+
+  // Adopt a server copy at load time (boot, or reconnect after being offline).
+  // If an earlier session left unsynced edits behind (`_dirty` + the base it was
+  // working from, persisted in localStorage — e.g. a hide-time beacon the server
+  // refused because the AI/other device had moved on), merge them in rather than
+  // letting "disk wins" discard them. Deletes are NOT honored here
+  // (keepOnLocalDelete): the persisted base can be older than the cache, and
+  // resurrecting a deleted record beats dropping someone else's.
+  async adoptOnLoad(res, opts = {}) {
+    const server = this.normalizeBlob(res.state);
+    let blob = res.state;
+    if (this._dirty) {
+      const local = this.diskPayload();
+      // Our unsynced edits already landed (the beacon made it): nothing to merge.
+      if (!sameData(local, server)) {
+        const acked = !!this._pendingWriteId && res.state.lastWriteId === this._pendingWriteId;
+        // A missing base (quota dropped it, or an old cache) is not a reason to
+        // discard the dirty cache: merge with an unknown base, which keeps both
+        // sides' records (and, with keepOnLocalDelete, resurrects rather than loses).
+        const base = acked ? server : this._base || null;
+        blob = mergeStates(base, local, server, { keepOnLocalDelete: true });
+      }
+    }
+    return this.adoptExternal(blob, res.rev, {
+      base: blob === res.state ? undefined : server,
+      jump: opts.jump,
+    });
   }
 
   async hydrateFromDisk() {
     const res = await loadState();
     if (res.ok && res.state && Array.isArray(res.state.tasks)) {
-      // Disk wins on boot, always. The localStorage copy is only a fast-paint
-      // cache: on a second device it is usually an OLD snapshot, and adopting
-      // it here is what used to overwrite the other device's tasks.
-      this.applyDiskState(res.state, res.rev, { jump: true });
+      // Disk wins on boot (the localStorage copy is only a fast-paint cache — on
+      // a second device it is usually an OLD snapshot), EXCEPT for edits this
+      // device made but never got acknowledged: those are merged on top.
+      await this.adoptOnLoad(res, { jump: true });
+      // The server AI API reads the board's timezone from the blob: publish ours
+      // the first time we see a server file that has none.
+      if (!res.state.timezone && browserTimeZone() && !this._dirty && !this._diskUnavailable) {
+        this._editSeq += 1;
+        this.setDirty(true);
+        this.writeDisk();
+      }
       this.startDiskPoll();
       // Once the loaded state is committed, clear to-dos deleted over a week
       // ago. Deferred so it runs against the hydrated state, not the empty one.
@@ -875,68 +1173,123 @@ export default class App extends React.Component {
     this.startDiskPoll();
   }
 
-  // Poll for changes made on another device so both stay current without a
-  // manual refresh. Skipped while the tab is hidden, while a write is in
-  // flight, and during an active edit/drag so nothing changes under the cursor.
+  // Poll for changes made elsewhere (other device, or the AI API writing
+  // state.json) so every open tab stays current without a manual refresh. 2.5s
+  // keeps an AI-created task visible within a few seconds; the poll is a plain
+  // GET whose rev is compared before anything is adopted, and it also fires on
+  // tab focus / visibility / network-online.
   startDiskPoll() {
     if (this._pollTimer) return;
-    this._pollTimer = setInterval(() => this.pollDisk(), 4000);
+    this._pollTimer = setInterval(() => this.pollDisk(), 2500);
   }
 
   async pollDisk() {
-    if (!this._hydrated || this._saveInFlight || this._diskTimer) return;
+    if (!this._hydrated || this._polling || this._saveInFlight || this._diskTimer) return;
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-    if (Date.now() - this._lastEditAt < 3000) return;
-    if (this.state.drag || this.state.marquee || this.state.editingId || this.state.wiring) return;
-    const el = typeof document !== 'undefined' ? document.activeElement : null;
-    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
-    const res = await loadState();
-    // A reachable Mac answers with ok (state, empty, or just a rev); only a
-    // transport failure comes back ok:false — that's what flips us to offline.
-    if (res.ok === false) {
-      this.markSync('offline');
+    // Unsynced local edits (a hide-time beacon was refused, or a save failed):
+    // push them through the compare-and-set + merge path instead of adopting
+    // over them. A 409 there is how we learn about (and merge) external changes.
+    if (this._dirty && !this._diskUnavailable) {
+      this.writeDisk();
       return;
     }
-    this.markSync('online');
-    // Mac is back after an offline stretch: re-enable disk writes/beacon.
-    this._diskUnavailable = false;
-    if (!res.ok || !res.state || !Array.isArray(res.state.tasks)) return;
-    if (typeof res.rev !== 'number' || res.rev === this._rev) return;
-    this.applyDiskState(res.state, res.rev);
+    this._polling = true;
+    // What we held when the GET left. If our own write (rev bump) or a new edit
+    // happens while it is in flight, the reply describes the past: adopting it
+    // would revert the user's edit and rewind _rev/_base/undo. Drop it.
+    const rev0 = this._rev;
+    const seq0 = this._editSeq;
+    try {
+      const res = await loadState();
+      // A reachable Mac answers with ok (state, empty, or just a rev); only a
+      // transport failure comes back ok:false — that's what flips us to offline.
+      if (res.ok === false) {
+        this.markSync('offline');
+        return;
+      }
+      if (this._rev !== rev0 || this._editSeq !== seq0) return;
+      const wasUnavailable = this._diskUnavailable;
+      const hasState = res.ok && res.state && Array.isArray(res.state.tasks);
+      if (!hasState) {
+        // Reachable but empty: nothing to adopt; remember its rev so a later
+        // write is a proper compare-and-set rather than a blind one.
+        if (wasUnavailable && typeof res.rev === 'number') {
+          this._rev = res.rev;
+          this._diskUnavailable = false;
+        }
+        this.markSync('online');
+        return;
+      }
+      // Same rev, or OLDER than what we already hold (a reply that raced a newer
+      // write): nothing to adopt. Adoption is rev-monotonic everywhere.
+      if (
+        typeof res.rev !== 'number' ||
+        (!wasUnavailable && typeof this._rev === 'number' && res.rev <= this._rev)
+      ) {
+        this.markSync('online');
+        return;
+      }
+      // State may have changed while the GET was in flight, or the user may be
+      // mid-gesture: leave it for the next tick (still offline/read-only if we
+      // were, so no edit can slip in before we have reconciled).
+      if (this._saveInFlight || this._diskTimer || this.isUserBusy()) return;
+      if (wasUnavailable) {
+        // Mac is back after an offline stretch: re-enable writes only AFTER we
+        // hold its rev; merges any unsynced pre-offline edits.
+        this._diskUnavailable = false;
+        this.markSync('online');
+        await this.adoptOnLoad(res);
+        return;
+      }
+      this.markSync('online');
+      // An edit started during the GET → it will go through the CAS+merge path.
+      if (this._dirty) return;
+      await this.adoptExternal(res.state, res.rev);
+    } finally {
+      this._polling = false;
+    }
   }
 
   // Record the live sync-to-Mac status for the header pill. Only re-renders
-  // when something actually changed, so the 4s poll doesn't thrash React.
+  // when something actually changed, so the poll doesn't thrash React.
   // A successful round-trip also stamps lastSyncAt for the "synced Xs ago" hint.
   markSync(next) {
     const patch = { syncState: next };
     if (next === 'online') patch.lastSyncAt = Date.now();
-    if (this.state.syncState === next && next !== 'online') return;
+    if (this.state.syncState === next) {
+      // The tooltip's "synced Xs ago" only needs a coarse refresh; re-rendering
+      // this whole component on every 2.5s poll is wasted work.
+      if (next !== 'online' || Date.now() - (this.state.lastSyncAt || 0) < 20000) return;
+    }
     this.setState(patch);
   }
 
-  // Manual "sync now": pull the latest from the Mac (adopting it when newer,
-  // and only when it won't clobber local edits) then push anything local so
-  // both ends match. Used by the header pill when sync has gone offline.
+  // Manual "sync now": pull the latest from the Mac (adopting it when newer;
+  // unsynced local edits are merged, never overwritten) then push anything local
+  // so both ends match. Used by the header pill when sync has gone offline.
   async syncNow() {
     if (!this._hydrated) return;
     this.markSync('syncing');
+    const rev0 = this._rev;
+    const seq0 = this._editSeq;
     const res = await loadState();
     if (res.ok === false) {
       this.markSync('offline');
       return;
     }
-    if (res.ok && res.state && Array.isArray(res.state.tasks) && typeof res.rev === 'number') {
-      // Adopt the newer disk state unless our local copy would be regressed by
-      // it (same guard writeDisk uses, so a manual sync can't lose work).
-      if (res.rev !== this._rev && !this.regressesDisk(res.state, this.diskPayload())) {
-        this.applyDiskState(res.state, res.rev);
-      } else if (typeof res.rev === 'number') {
-        this._rev = res.rev;
-      }
+    const raced = this._rev !== rev0 || this._editSeq !== seq0; // reply may be stale
+    const hasState =
+      !raced && res.ok && res.state && Array.isArray(res.state.tasks) && typeof res.rev === 'number';
+    if (this._diskUnavailable) {
+      this._diskUnavailable = false;
+      if (hasState) await this.adoptOnLoad(res);
+      else if (typeof res.rev === 'number') this._rev = res.rev;
+    } else if (hasState && (typeof this._rev !== 'number' || res.rev > this._rev) && !this._dirty && !this._saveInFlight && !this._diskTimer) {
+      await this.adoptExternal(res.state, res.rev);
     }
     this.markSync('online');
-    await this.writeDisk();
+    // Dirty → compare-and-set write, which merges if the Mac moved on.
+    if (this._dirty) await this.writeDisk();
   }
 
   componentWillUnmount() {
@@ -945,6 +1298,8 @@ export default class App extends React.Component {
     clearInterval(this.timer);
     clearInterval(this._pollTimer);
     document.removeEventListener('visibilitychange', this._onVisibility);
+    window.removeEventListener('focus', this._onFocusPoll);
+    window.removeEventListener('online', this._onFocusPoll);
     window.removeEventListener('pagehide', this._onBeforeUnload);
     this.flushDiskSave();
     document.removeEventListener('keydown', this.onDocKeyDown);
@@ -1002,7 +1357,7 @@ export default class App extends React.Component {
     this.undoStack.push(this.snapshot());
     if (this.undoStack.length > 100) this.undoStack.shift();
     this.redoStack = [];
-    this.saveLocal(t, tr, tg, del, dv, bk, td);
+    this.saveLocal(t, tr, tg, del, dv, bk, td, true);
     this.setState({ tasks: t, tracks: tr, tags: tg, deletedTracks: del, dividers: dv, backlog: bk, todos: td });
     this.syncDisk();
   }
@@ -1035,7 +1390,7 @@ export default class App extends React.Component {
     const prevDividers = prev.dividers ?? this.state.dividers;
     const prevBacklog = prev.backlog ?? this.state.backlog;
     const prevTodos = prev.todos ?? this.state.todos;
-    this.saveLocal(prev.tasks, prev.tracks, prevTags, prevDeleted, prevDividers, prevBacklog, prevTodos);
+    this.saveLocal(prev.tasks, prev.tracks, prevTags, prevDeleted, prevDividers, prevBacklog, prevTodos, true);
     const liveIds = new Set(prev.tasks.map((t) => t.id));
     this.setState({
       tasks: prev.tasks,
@@ -1064,7 +1419,7 @@ export default class App extends React.Component {
     const nextDividers = next.dividers ?? this.state.dividers;
     const nextBacklog = next.backlog ?? this.state.backlog;
     const nextTodos = next.todos ?? this.state.todos;
-    this.saveLocal(next.tasks, next.tracks, nextTags, nextDeleted, nextDividers, nextBacklog, nextTodos);
+    this.saveLocal(next.tasks, next.tracks, nextTags, nextDeleted, nextDividers, nextBacklog, nextTodos, true);
     const liveIds = new Set(next.tasks.map((t) => t.id));
     this.setState({
       tasks: next.tasks,
@@ -1429,6 +1784,29 @@ export default class App extends React.Component {
   // Every finished task, newest first. A task counts as finished at its
   // scheduled END (start + duration), not when the checkbox was clicked, since
   // done is often marked late; the click time is kept only as `markedAt`.
+  // "Copy schedule": yesterday/today/tomorrow as Markdown on the clipboard, to
+  // paste into another AI chat for planning. Resolves true when copied.
+  async copyScheduleSnapshot() {
+    const { tasks, tracks, originMs } = this.state;
+    const text = buildScheduleSnapshot({ tasks, tracks, originMs });
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) {
+      // Fallback for browsers/contexts without the async clipboard API.
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch (e2) { ok = false; }
+      ta.remove();
+      return ok;
+    }
+  }
+
   completedTasks() {
     const { tasks, tracks, backlog, originMs } = this.state;
     const trackById = {};
@@ -1443,7 +1821,7 @@ export default class App extends React.Component {
         startMs,
         completedAt: startMs + (src.duration || 0) * MS_PER_MIN,
         markedAt: typeof src.completedAt === 'number' ? src.completedAt : null,
-        claudeSession: !!src.claudeSession,
+        createdBy: src.createdBy,
         trackName: track.name,
         trackColor: track.color,
       });
@@ -1895,13 +2273,6 @@ export default class App extends React.Component {
     this.persist(tasks);
   }
 
-  // Manual "this task is a Claude session" flag (clay outline on the card).
-  // Toggled from the small sparkle button at the card's bottom-right corner.
-  toggleClaudeSession(id) {
-    const tasks = this.state.tasks.map((t) => (t.id === id ? { ...t, claudeSession: !t.claudeSession } : t));
-    this.persist(tasks);
-  }
-
   // ── To-do list ────────────────────────────────────────────────────────────
   openTodoPanel() {
     this.setState({ todoPanelOpen: !this.state.todoPanelOpen, panelTaskId: null, backlogTrackId: null });
@@ -2024,9 +2395,12 @@ export default class App extends React.Component {
     this.persist(tasks, null, null, null, null, null, todos);
   }
 
-  setTodoNotes(id, notes) {
+  setTodoNotes(id, draft, start) {
     const cur = this.state.todos.find((t) => t.id === id);
-    if (!cur || (cur.notes || '') === (notes || '')) return;
+    if (!cur) return;
+    // Three-way: what the edit started from, the user's draft, what is there now.
+    const notes = typeof start === 'string' ? mergeNotes(start, draft || '', cur.notes || '') : draft;
+    if ((cur.notes || '') === (notes || '')) return;
     const todos = this.state.todos.map((t) => (t.id === id ? { ...t, notes } : t));
     // One note, two views: the linked board task shows the same text.
     const tasks = cur.taskId ? this.state.tasks.map((t) => (t.id === cur.taskId ? { ...t, notes } : t)) : null;
@@ -2133,6 +2507,8 @@ export default class App extends React.Component {
       done: !!todo.done,
       parentIds: [],
       todoId: todo.id,
+      // #agent: a to-do the agent made yields a task the agent made.
+      createdBy: todo.createdBy,
     };
     const todos = this.state.todos.map((t) => (t.id === todoId ? { ...t, taskId: task.id } : t));
     this.persist([...this.state.tasks, task], null, null, null, null, null, todos);
@@ -3294,9 +3670,13 @@ export default class App extends React.Component {
 
   // Detail-panel notes: goes through persist() so it saves to disk+localStorage
   // and is undoable, exactly like any other task edit.
-  setTaskNotes(id, notes) {
+  setTaskNotes(id, draft, start) {
     const cur = this.state.tasks.find((t) => t.id === id);
-    if (!cur || (cur.notes || '') === (notes || '')) return;
+    if (!cur) return;
+    // Three-way: what the edit started from, the user's draft, what is there now
+    // (the AI or another device may have appended while the editor was open).
+    const notes = typeof start === 'string' ? mergeNotes(start, draft || '', cur.notes || '') : draft;
+    if ((cur.notes || '') === (notes || '')) return;
     const tasks = this.state.tasks.map((t) => (t.id === id ? { ...t, notes } : t));
     this.persist(tasks);
   }
@@ -3437,7 +3817,7 @@ export default class App extends React.Component {
           else if (a.type === 'rename') this.setTodoTitle(a.id, a.title);
           else if (a.type === 'renameNext') this.renameTodoAndAdd(a.id, a.title, a.parentId);
           else if (a.type === 'indent') this.indentTodo(a.id, a.dir, a.title);
-          else if (a.type === 'notes') this.setTodoNotes(a.id, a.notes);
+          else if (a.type === 'notes') this.setTodoNotes(a.id, a.notes, a.start);
           else if (a.type === 'remove') this.removeTodo(a.id);
           else if (a.type === 'restore') this.restoreTodo(a.id);
           else if (a.type === 'reorder') this.reorderTodo(a.dragId, a.targetId);
@@ -4192,17 +4572,6 @@ export default class App extends React.Component {
           ? undefined
           : glow;
       if (selected) boxShadow = '0 0 0 2px #22d3ee, 0 6px 18px rgba(0,0,0,.45)';
-      // Claude-session marker: a clay stripe down the card's leading edge (left
-      // in horizontal, top in vertical). Painted as a background layer so it
-      // survives the in-progress pulse animation, which owns box-shadow.
-      const claudeSession = !!t.claudeSession;
-      if (claudeSession) {
-        // Slight vertical fade so the stripe reads as lit rather than painted.
-        const stripe = V
-          ? 'linear-gradient(90deg, #e08a6a, #c26545) 0 0 / 100% 4px no-repeat'
-          : 'linear-gradient(180deg, #e08a6a, #c26545) 0 0 / 4px 100% no-repeat';
-        bg = stripe + ', ' + bg;
-      }
       // Pomodoro focus binding: the task you're focusing on glows teal and pulses.
       const isFocus = t.id === this.state.focusTaskId;
       if (isFocus) boxShadow = '0 0 0 2px #5eead4, 0 0 16px rgba(94,234,212,.55), 0 6px 18px rgba(0,0,0,.45)';
@@ -4266,14 +4635,11 @@ export default class App extends React.Component {
         // the accented state of the on-card notes icon. Derived from the same
         // t.notes the DetailPanel/MarkdownNotes edits, so it updates live.
         hasNotes: !!(t.notes && t.notes.trim()),
-        claudeSession,
+        // #agent: created by the agent rather than by hand.
+        agentMade: t.createdBy === 'ai',
         // #link: this card came from a to-do; the card and the to-do row both
         // carry the stitch mark so the pair is recognisable from either side.
         linkedTodo: !!t.todoId,
-        onToggleClaude: (e) => {
-          e.stopPropagation();
-          this.toggleClaudeSession(t.id);
-        },
         editing: this.state.editingId === t.id,
         timeLabel: fmt(start, this.props.timeFormat) + ' · ' + durLabel(duration),
         // #92: data for the custom glass hover-card (full name + time range +
@@ -4863,6 +5229,7 @@ export default class App extends React.Component {
       addTrack: () => this.addTrack(),
       onOpenArchive: () => this.goArchive(),
       onOpenCompleted: () => this.goCompleted(),
+      onCopySchedule: () => this.copyScheduleSnapshot(),
       onOpenTodo: () => this.openTodoPanel(),
       todoOpen: this.state.todoPanelOpen,
       todoCount: this.state.todos.filter(
@@ -5184,7 +5551,7 @@ export default class App extends React.Component {
               onRename={(id, title) => this.setTaskTitle(id, title)}
               onToggleDone={() => this.toggleDone(panelTask)}
               onSendToBacklog={() => this.sendToBacklog(panelTask.id)}
-              onSaveNotes={(notes) => this.setTaskNotes(panelTask.id, notes)}
+              onSaveNotes={(notes, start) => this.setTaskNotes(panelTask.id, notes, start)}
               todoSnapshots={panelTask.todoSnapshots}
               onToggleTodo={(notes, snaps) => this.setTaskTodo(panelTask.id, notes, snaps)}
             />
